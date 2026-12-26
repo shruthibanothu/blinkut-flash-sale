@@ -1,0 +1,1 @@
+{"name":"blinkut-flash-sale","private":true,"dependencies":{"express":"^4.21.0","pg":"^8.13.0","ioredis":"^5.4.0"}}

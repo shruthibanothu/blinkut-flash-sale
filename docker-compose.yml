@@ -1,0 +1,21 @@
+x-app: &app
+  build: .
+  restart: unless-stopped
+  env_file: .env
+  depends_on: {db: {condition: service_healthy}, redis: {condition: service_started}}
+services:
+  db:
+    image: postgres:16-alpine
+    environment: {POSTGRES_PASSWORD: pg}
+    volumes: ["./db.sql:/docker-entrypoint-initdb.d/db.sql", "pg:/var/lib/postgresql/data"]
+    healthcheck: {test: ["CMD","pg_isready","-h","127.0.0.1","-U","postgres"], interval: 3s, retries: 20}
+  redis:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes
+    volumes: ["redis:/data"]
+  gateway: {<<: *app, command: node src/gateway.js, ports: ["8080:3000"]}
+  catalog: {<<: *app, command: node src/catalog.js}
+  inventory: {<<: *app, command: node src/inventory.js}
+  checkout: {<<: *app, command: node src/checkout.js}
+  worker: {<<: *app, command: node src/worker.js}
+volumes: {pg: {}, redis: {}}
