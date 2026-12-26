@@ -1,0 +1,268 @@
+From 14050e53d0558b9c108133986614f6ff18211b4b Mon Sep 17 00:00:00 2001
+From: shruthibanothu <shruthibanothu@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 11:38:06 +0000
+Subject: [PATCH] Fix load test, faster reserve, waiting room, ops dashboard,
+ MCP server, OpenAPI
+
+---
+ .env.example     |  1 +
+ README.md        |  6 +++++-
+ load/k6.js       | 12 ++++++++++--
+ openapi.yaml     | 25 +++++++++++++++++++++++++
+ ops/mcp.js       | 16 ++++++++++++++++
+ src/catalog.js   |  2 +-
+ src/gateway.js   | 38 +++++++++++++++++++++++++++++++++++---
+ src/inventory.js | 23 ++++++++++++++++-------
+ src/lib.js       | 15 +++++++++++++--
+ 9 files changed, 122 insertions(+), 16 deletions(-)
+ create mode 100644 openapi.yaml
+ create mode 100644 ops/mcp.js
+
+diff --git a/.env.example b/.env.example
+index 6ce8edf..241c59c 100644
+--- a/.env.example
++++ b/.env.example
+@@ -1,3 +1,4 @@
+ TOKEN_SECRET=change-me
+ WEBHOOK_SECRET=whsec_aiopen_r2_test
+ EVAL_ENABLED=true
++OPS_KEY=change-me-too
+diff --git a/README.md b/README.md
+index d6ca252..38381c9 100644
+--- a/README.md
++++ b/README.md
+@@ -24,5 +24,9 @@ Services: gateway, catalog (read model), inventory, checkout (saga + mock paymen
+ ## Consistency
+ Inventory is strongly consistent (conditional update in Postgres). The catalog is eventually consistent. Delivery is at least once; consumers are idempotent.
+ 
++## API and ops
++API spec: `openapi.yaml`. Dashboard: `/ops/dashboard?key=OPS_KEY`.
++MCP server (`ops/mcp.js`, Node 18+): add to your MCP client with command `node`, args `["/path/to/ops/mcp.js"]`, env `BASE` and `OPS_KEY`, then ask "why did checkout errors spike at 20:03?"
++
+ ## Not done yet
+-OpenAPI file, latency histograms and dashboard, AI ops/MCP server, a real waiting-room queue, DLQ replay tool, chaos test.
++DLQ replay tool, chaos test.
+diff --git a/load/k6.js b/load/k6.js
+index 202f7e8..a71380c 100644
+--- a/load/k6.js
++++ b/load/k6.js
+@@ -1,12 +1,20 @@
+ import http from 'k6/http';
++import {sleep} from 'k6';
+ import {Counter} from 'k6/metrics';
+ const BASE=__ENV.BASE||'http://localhost:8080',STOCK=100;
+-const reserved=new Counter('reserved');
++const reserved=new Counter('reserved'),oversell=new Counter('oversell_count');
+ http.setResponseCallback(http.expectedStatuses(200,201,409,429));
+ export const options={scenarios:{spike:{executor:'constant-arrival-rate',rate:500,timeUnit:'1s',duration:'30s',preAllocatedVUs:500}},
+-  thresholds:{reserved:[`count<=${STOCK}`],http_req_failed:['rate<0.01']}};
++  thresholds:{oversell_count:['count==0'],http_req_failed:['rate<0.01']}};
+ const J={'content-type':'application/json'};
+ export function setup(){return http.post(`${BASE}/api/eval/setup`,JSON.stringify({store_id:'s1',product_id:'p1',stock:STOCK,users:2000}),{headers:J}).json()}
++// after payments settle: units sold, held and left must not exceed the seeded stock
++export function teardown(){
++  sleep(15);
++  const s=http.get(`${BASE}/api/eval/stock?store_id=s1&product_id=p1`).json();
++  console.log(JSON.stringify(s));
++  oversell.add(Math.max(0,s.available+s.held+s.confirmed-STOCK));
++}
+ export default function(d){
+   const u=d.users[Math.floor(Math.random()*d.users.length)],h={...J,authorization:`Bearer ${u.token}`};
+   const r=http.post(`${BASE}/api/cart/reserve`,JSON.stringify({store_id:'s1',product_id:'p1',qty:1}),{headers:h});
+diff --git a/openapi.yaml b/openapi.yaml
+new file mode 100644
+index 0000000..1c57f0f
+--- /dev/null
++++ b/openapi.yaml
+@@ -0,0 +1,25 @@
++openapi: 3.0.3
++info: {title: Blinkut Flash Sale, version: "1.0"}
++components:
++  securitySchemes: {bearer: {type: http, scheme: bearer}}
++paths:
++  /api/stores/{storeId}/products:
++    get: {parameters: [{name: storeId, in: path, required: true, schema: {type: string}}], responses: {"200": {description: "{products:[{product_id,available}]}"}}}
++  /api/cart/reserve:
++    post:
++      security: [{bearer: []}]
++      requestBody: {content: {application/json: {schema: {type: object, required: [store_id, product_id, qty], properties: {store_id: {type: string}, product_id: {type: string}, qty: {type: integer, minimum: 1, maximum: 5}}}}}}
++      responses: {"201": {description: reservation_id}, "400": {description: invalid}, "401": {description: unauthorized}, "409": {description: sold out}, "429": {description: shed, with Retry-After}}
++  /api/checkout:
++    post:
++      security: [{bearer: []}]
++      parameters: [{name: Idempotency-Key, in: header, required: true, schema: {type: string}}]
++      requestBody: {content: {application/json: {schema: {type: object, properties: {reservation_id: {type: string}}}}}}
++      responses: {"201": {description: "order {id,status,reservation_id}"}, "200": {description: replayed order}, "404": {description: unknown reservation}, "409": {description: not held}, "422": {description: key reused}}
++  /api/orders/{id}:
++    get: {security: [{bearer: []}], parameters: [{name: id, in: path, required: true, schema: {type: string}}], responses: {"200": {description: order}, "404": {description: not found}}}
++  /api/payments/webhook:
++    post:
++      parameters: [{name: X-Signature, in: header, required: true, schema: {type: string}}]
++      requestBody: {content: {application/json: {schema: {type: object, properties: {event_id: {type: string}, order_id: {type: string}, status: {type: string, enum: [succeeded, failed]}}}}}}
++      responses: {"200": {description: processed}, "401": {description: bad signature}}
+diff --git a/ops/mcp.js b/ops/mcp.js
+new file mode 100644
+index 0000000..be8d256
+--- /dev/null
++++ b/ops/mcp.js
+@@ -0,0 +1,16 @@
++// MCP server over stdio: gives an AI client the metrics and errors around a time
++const rl=require('readline').createInterface({input:process.stdin});
++const out=(id,result)=>console.log(JSON.stringify({jsonrpc:'2.0',id,result}));
++const tool={name:'get_incident',description:'RED metrics per service and error logs (with correlation IDs) around a time. Use to explain error spikes.',
++  inputSchema:{type:'object',properties:{at:{type:'string',description:'HH:MM in IST (today) or ISO time'}},required:['at']}};
++rl.on('line',async line=>{
++  const {id,method,params}=JSON.parse(line);
++  if(id===undefined) return;
++  if(method==='initialize') return out(id,{protocolVersion:params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:'blinkut-ops',version:'1.0'}});
++  if(method==='tools/list') return out(id,{tools:[tool]});
++  if(method==='tools/call'){
++    const text=await fetch(`${process.env.BASE}/ops/incident?at=${encodeURIComponent(params.arguments.at)}`,{headers:{'x-ops-key':process.env.OPS_KEY}}).then(r=>r.text()).catch(e=>e.message);
++    return out(id,{content:[{type:'text',text}]});
++  }
++  out(id,{});
++});
+diff --git a/src/catalog.js b/src/catalog.js
+index cf8defd..969900b 100644
+--- a/src/catalog.js
++++ b/src/catalog.js
+@@ -2,6 +2,6 @@ const {redis,h,app}=require('./lib');
+ const a=app('catalog'),r=redis();
+ a.get('/stores/:id',h(async(req,res)=>{
+   const all=await r.hgetall('cat:'+req.params.id);
+-  res.json({products:Object.entries(all).map(([product_id,v])=>({product_id,available:JSON.parse(v).available}))});
++  res.json({products:Object.entries(all).map(([product_id,v])=>({product_id,available:JSON.parse(v).available})).sort((x,y)=>x.product_id.localeCompare(y.product_id,undefined,{numeric:true}))});
+ }));
+ a.listen(3000);
+diff --git a/src/gateway.js b/src/gateway.js
+index c7cd940..62a5e96 100644
+--- a/src/gateway.js
++++ b/src/gateway.js
+@@ -1,4 +1,4 @@
+-const {redis,h,app,call,hmac,same,crypto}=require('./lib');
++const {redis,h,app,call,hmac,same,crypto,minute,BUCKETS}=require('./lib');
+ const a=app('gateway'),r=redis(),S=process.env.TOKEN_SECRET;
+ const send=(res,x)=>{if(x.retry)res.set('retry-after',x.retry);res.status(x.status).json(x.body)};
+ const shed=(res,s)=>res.set('retry-after',String(s)).status(429).json({error:'busy, retry'});
+@@ -17,8 +17,13 @@ a.post('/api/cart/reserve',guard,h(async(req,res)=>{
+   if(!store_id||!product_id||!Number.isInteger(qty)||qty<1||qty>5) return res.status(400).json({error:'invalid input'});
+   const k=`${store_id}:${product_id}`;
+   if(await r.exists('soldout:'+k)) return res.status(409).json({error:'sold out'});
+-  // admission gate: cap attempts per product per second
+-  if(await count(`gate:${k}:${Math.floor(Date.now()/1000)}`)>500) return shed(res,1+Math.floor(Math.random()*3));
++  // waiting room: FIFO by first attempt, 500 admissions per product per second
++  const q='wait:'+k;
++  await r.zremrangebyscore(q,0,Date.now()-10000);
++  await r.zadd(q,'NX',Date.now(),req.user);
++  const rank=await r.zrank(q,req.user);
++  if(rank>=500||await count(`gate:${k}:${Math.floor(Date.now()/1000)}`)>500) return shed(res,Math.min(5,1+Math.floor(rank/500)));
++  await r.zrem(q,req.user);
+   const x=await call('http://inventory:3000/reserve',req.cid,{store_id,product_id,qty,user_id:req.user}).catch(()=>null);
+   if(!x) return shed(res,2);
+   if(x.status===409&&qty===1) await r.set('soldout:'+k,1,'PX',500);
+@@ -33,4 +38,31 @@ if(process.env.EVAL_ENABLED==='true') a.post('/api/eval/setup',h(async(req,res)=
+   await r.del(`soldout:${req.body.store_id}:${req.body.product_id}`);
+   res.json({users:Array.from({length:Math.min(req.body.users||1,10000)},()=>{const id=crypto.randomUUID();return {id,token:`${id}.${hmac(S,id)}`}})});
+ }));
++if(process.env.EVAL_ENABLED==='true') a.get('/api/eval/stock',h(async(req,res)=>send(res,await call('http://inventory:3000/stats',req.cid,req.query))));
++// ops: RED metrics and errors per minute
++async function report(end,n){
++  const out=[];
++  for(let i=n-1;i>=0;i--){
++    const t=minute(new Date(end-i*60000)),services={};
++    for(const s of ['gateway','catalog','inventory','checkout']){
++      const m=await r.hgetall(`m:${t}:${s}`); if(!m.requests) continue;
++      let seen=0; const p95=BUCKETS.find(b=>(seen+=+(m['le'+b]||0))>=0.95*m.requests);
++      services[s]={requests:+m.requests,errors:+(m.errors||0),shed:+(m.shed||0),p95_ms_under:p95};
++    }
++    out.push({minute_utc:t,services,errors:(await r.lrange('err:'+t,-10,-1)).map(JSON.parse)});
++  }
++  return out;
++}
++const ops=(req,res,next)=>process.env.OPS_KEY&&(req.get('x-ops-key')||req.query.key)===process.env.OPS_KEY?next():res.status(401).json({error:'ops key required'});
++a.get('/ops/incident',ops,h(async(req,res)=>{
++  let at=String(req.query.at||'');
++  if(/^\d\d:\d\d$/.test(at)) at=new Date(Date.now()+19800000).toISOString().slice(0,11)+at+':00+05:30'; // HH:MM means IST today
++  const end=at?Date.parse(at):Date.now();
++  if(Number.isNaN(end)) return res.status(400).json({error:'bad time'});
++  res.json(await report(end+120000,5));
++}));
++a.get('/ops/dashboard',ops,h(async(req,res)=>{
++  const rows=(await report(Date.now(),15)).flatMap(x=>Object.entries(x.services).map(([s,m])=>`<tr><td>${x.minute_utc}</td><td>${s}</td><td>${(m.requests/60).toFixed(1)}</td><td>${m.errors}</td><td>${m.shed}</td><td>${m.p95_ms_under}</td></tr>`));
++  res.send(`<meta http-equiv="refresh" content="10"><h1>RED dashboard</h1><table border="1" cellpadding="4"><tr><th>Minute (UTC)</th><th>Service</th><th>Avg req/s</th><th>Errors</th><th>429</th><th>p95 under (ms)</th></tr>${rows.join('')}</table>`);
++}));
+ a.listen(3000);
+diff --git a/src/inventory.js b/src/inventory.js
+index 3f6fbd6..afb4eb8 100644
+--- a/src/inventory.js
++++ b/src/inventory.js
+@@ -7,15 +7,24 @@ async function move(c,r,delta){
+   if(s) await emit(c,'inv',`${s.store_id}:${s.product_id}`,'stock.changed',s);
+   return !!s;
+ }
++// one statement: the row lock on a hot product is held for the shortest possible time
++const RESERVE=`WITH s AS (UPDATE inv.stock SET available=available-$3,version=version+1
++  WHERE store_id=$1 AND product_id=$2 AND available>=$3 RETURNING store_id,product_id,available,version::int),
++o AS (INSERT INTO inv.outbox(key,type,payload) SELECT store_id||':'||product_id,'stock.changed',to_jsonb(s) FROM s)
++INSERT INTO inv.reservations(store_id,product_id,user_id,qty,expires_at)
++SELECT store_id,product_id,$4,$3,now()+interval '2 minutes' FROM s RETURNING id`;
+ a.post('/reserve',h(async(req,res)=>{
+   const b=req.body;
+-  const id=await tx(async c=>{
+-    if(!await move(c,b,-b.qty)) return null;
+-    const {rows:[r]}=await c.query(`INSERT INTO inv.reservations(store_id,product_id,user_id,qty,expires_at)
+-      VALUES($1,$2,$3,$4,now()+interval '2 minutes') RETURNING id`,[b.store_id,b.product_id,b.user_id,b.qty]);
+-    return r.id;
+-  });
+-  id?res.status(201).json({reservation_id:id}):res.status(409).json({error:'sold out'});
++  const {rows:[r]}=await db.query(RESERVE,[b.store_id,b.product_id,b.qty,b.user_id]);
++  r?res.status(201).json({reservation_id:r.id}):res.status(409).json({error:'sold out'});
++}));
++a.post('/stats',h(async(req,res)=>{
++  const {rows:[x]}=await db.query(`SELECT s.available,
++    COALESCE(SUM(r.qty) FILTER(WHERE r.status='HELD'),0)::int held,
++    COALESCE(SUM(r.qty) FILTER(WHERE r.status='CONFIRMED'),0)::int confirmed
++    FROM inv.stock s LEFT JOIN inv.reservations r USING(store_id,product_id)
++    WHERE s.store_id=$1 AND s.product_id=$2 GROUP BY s.available`,[req.body.store_id,req.body.product_id]);
++  res.json(x||{});
+ }));
+ a.get('/reservations/:id',h(async(req,res)=>{
+   const {rows:[r]}=await db.query('SELECT * FROM inv.reservations WHERE id=$1',[req.params.id]);
+diff --git a/src/lib.js b/src/lib.js
+index 6b81ca2..9d8e1c9 100644
+--- a/src/lib.js
++++ b/src/lib.js
+@@ -5,12 +5,23 @@ const log=(o)=>console.log(JSON.stringify({ts:new Date().toISOString(),...o}));
+ const hmac=(secret,data)=>crypto.createHmac('sha256',secret).update(data).digest('hex');
+ const same=(a,b)=>a.length===b.length&&crypto.timingSafeEqual(Buffer.from(a),Buffer.from(b));
+ // wraps async handlers so errors become responses
+-const h=fn=>(req,res)=>fn(req,res).catch(e=>{log({level:'error',cid:req.cid,err:e.message});res.status(e.code==='22P02'?400:500).json({error:'request failed'})});
++let mr;
++const minute=(d=new Date())=>d.toISOString().slice(0,16);
++const note=e=>{if(mr){const k='err:'+minute();mr.multi().rpush(k,JSON.stringify(e)).ltrim(k,-100,-1).expire(k,86400).exec().catch(()=>{})}};
++const BUCKETS=[10,25,50,100,250,500,1000,3000,10000];
++function record(service,status,ms){
++  const k=`m:${minute()}:${service}`,p=mr.pipeline().hincrby(k,'requests',1).hincrby(k,'le'+(BUCKETS.find(b=>ms<=b)||10000),1).expire(k,86400);
++  if(status>=500)p.hincrby(k,'errors',1); if(status===429)p.hincrby(k,'shed',1); p.exec().catch(()=>{});
++}
++const h=fn=>(req,res)=>fn(req,res).catch(e=>{log({level:'error',cid:req.cid,err:e.message});note({cid:req.cid,path:req.path,err:e.message});res.status(e.code==='22P02'?400:500).json({error:'request failed'})});
+ function app(service){
++  mr=mr||redis();
+   const a=express(),m={requests:0,errors:0,duration_ms_sum:0};
+   a.use(express.json({verify:(req,_res,buf)=>{req.raw=buf.toString()}}));
+   a.use((req,res,next)=>{const t=Date.now();req.cid=req.get('x-correlation-id')||crypto.randomUUID();res.set('x-correlation-id',req.cid);
+     res.on('finish',()=>{const ms=Date.now()-t;m.requests++;m.duration_ms_sum+=ms;if(res.statusCode>=500)m.errors++;
++      if(!/^\/(ops|metrics)/.test(req.path))record(service,res.statusCode,ms);
++      if(res.statusCode>=500)note({service,cid:req.cid,path:req.path,status:res.statusCode,ms});
+       log({service,cid:req.cid,method:req.method,path:req.path,status:res.statusCode,ms})});next()});
+   a.get('/metrics',(_q,res)=>res.type('text').send(Object.entries(m).map(([k,v])=>`${k}_total{service="${service}"} ${v}`).join('\n')));
+   return a;
+@@ -24,4 +35,4 @@ async function call(url,cid,body,headers={}){
+ async function tx(fn){const c=await db.connect();try{await c.query('BEGIN');const r=await fn(c);await c.query('COMMIT');return r}catch(e){await c.query('ROLLBACK');throw e}finally{c.release()}}
+ // outbox row is written in the same transaction as the state change
+ const emit=(c,schema,key,type,payload)=>c.query(`INSERT INTO ${schema}.outbox(key,type,payload) VALUES($1,$2,$3)`,[key,type,payload]);
+-module.exports={db,redis,log,hmac,same,h,app,call,tx,emit,crypto};
++module.exports={db,redis,log,hmac,same,h,app,call,tx,emit,crypto,minute,BUCKETS};
+-- 
+2.43.0
+
